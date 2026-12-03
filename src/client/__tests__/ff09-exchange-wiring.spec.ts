@@ -2,13 +2,12 @@ import { describe, it, expect, vi } from "vitest";
 import { EufyMega } from "../eufy-mega.js";
 import type { CommandContext } from "../../model/capabilities/types.js";
 import type { DeviceUserDirectory, Ff09SettingsReader } from "../../core/contracts.js";
-import { DeviceTopicsDeniedError } from "../../transport/mqtt/secure-mqtt.js";
+import { DeviceType } from "../../model/device-types.js";
 
 /**
- * The providers the facade binds a lock with: the `ff09` exchange goes over secure MQTT, also for a lock
- * with a P2P endpoint, and over that endpoint only where the security cluster denies every topic of the
- * device; the cloud's local-user records go to the device's own serial and its station's. Transports are
- * stubbed; only the facade's wiring runs.
+ * The providers the facade binds a lock with: the `ff09` exchange goes over the device's own P2P session where it
+ * has one and is not a standalone video lock, else over secure MQTT; the cloud's local-user records go to the
+ * device's own serial and its station's. Transports and the registry are stubbed; only the facade's wiring runs.
  */
 const SN = "T85L0K0000000000";
 const ADMIN = "0".repeat(40);
@@ -17,11 +16,12 @@ function ctx(hasP2p: boolean): CommandContext {
   return { channel: 0, codec: "lock", serial: SN, paramIds: new Set(), adminUserId: ADMIN, hasP2p };
 }
 
-function facade() {
+function facade(deviceType: number = DeviceType.LOCK_85L0) {
   const eufy = new EufyMega({ email: "t@example.com", password: "x" });
   const internals = eufy as unknown as {
     mqtt: { exchangeFf09: (...a: unknown[]) => Promise<unknown> };
     p2p: { exchangeFf09: (...a: unknown[]) => Promise<unknown> };
+    registry: { require: (sn: string) => unknown };
     mega: {
       addDeviceLocalUser: (...a: unknown[]) => Promise<unknown>;
       saveDevicePassword: (...a: unknown[]) => Promise<unknown>;
@@ -30,55 +30,47 @@ function facade() {
     ff09SettingsReaderFor(sn: string, c: CommandContext): Ff09SettingsReader | undefined;
     deviceUsersFor(sn: string, c: CommandContext): DeviceUserDirectory;
   };
+  vi.spyOn(internals.registry, "require").mockReturnValue({ sn: SN, raw: { device_type: deviceType } });
   return { eufy, internals };
 }
 
 describe("facade ff09 exchange + device-user wiring", () => {
   it.each([
-    ["an MQTT-driven lock", false],
-    ["a lock with a P2P endpoint", true],
-  ])("sends the exchange over MQTT with the device identity, on %s", async (_name, hasP2p) => {
-    const { internals } = facade();
-    const exchange = vi.spyOn(internals.mqtt, "exchangeFf09").mockResolvedValue({ status: 0, fields: new Map() });
+    ["over MQTT on a lock with no P2P endpoint", DeviceType.LOCK_85L0, false, "mqtt"],
+    ["over MQTT on a standalone T85V0, which has a P2P endpoint", DeviceType.LOCK_85V0, true, "mqtt"],
+    ["over P2P on a Smart Lock C220", DeviceType.LOCK_8506, true, "p2p"],
+  ] as const)("sends the exchange with the device identity %s", async (_name, deviceType, hasP2p, wire) => {
+    const { internals } = facade(deviceType);
+    const sent = { status: 0, fields: new Map() };
+    const mqtt = vi.spyOn(internals.mqtt, "exchangeFf09").mockResolvedValue(sent);
+    const p2p = vi.spyOn(internals.p2p, "exchangeFf09").mockResolvedValue(sent);
 
-    const reader = internals.ff09SettingsReaderFor(SN, ctx(hasP2p));
-    await reader!.exchange!(0x24, 6012, [Buffer.from([4])]);
+    await internals.ff09SettingsReaderFor(SN, ctx(hasP2p))!.exchange!(0x24, 6012, [Buffer.from([4])]);
 
-    expect(exchange).toHaveBeenCalledWith(SN, {
+    const [used, other] = wire === "mqtt" ? [mqtt, p2p] : [p2p, mqtt];
+    expect(used).toHaveBeenCalledWith(SN, {
       adminUserId: ADMIN,
       deviceSn: SN,
       commandCode: 0x24,
       apiCommand: 6012,
       fields: [Buffer.from([4])],
     });
-  });
-
-  it("sends the exchange over the P2P session where the security cluster denies the device's topics", async () => {
-    const { internals } = facade();
-    vi.spyOn(internals.mqtt, "exchangeFf09").mockRejectedValue(new DeviceTopicsDeniedError(SN, "eufy_security", []));
-    const overP2p = vi.spyOn(internals.p2p, "exchangeFf09").mockResolvedValue({ status: 0, fields: new Map() });
-
-    await internals.ff09SettingsReaderFor(SN, ctx(true))!.exchange!(0x2c, 6012, []);
-
-    expect(overP2p).toHaveBeenCalledWith(SN, {
-      adminUserId: ADMIN,
-      deviceSn: SN,
-      commandCode: 0x2c,
-      apiCommand: 6012,
-      fields: [],
-    });
+    expect(other).not.toHaveBeenCalled();
   });
 
   it.each([
-    ["any other MQTT failure on a lock with a P2P endpoint", true, new Error("no ff09 0x2c reply")],
-    ["a denial on a lock with no P2P endpoint", false, new DeviceTopicsDeniedError(SN, "eufy_security", [])],
-  ])("rejects without trying P2P on %s", async (_name, hasP2p, failure) => {
-    const { internals } = facade();
-    vi.spyOn(internals.mqtt, "exchangeFf09").mockRejectedValue(failure);
-    const overP2p = vi.spyOn(internals.p2p, "exchangeFf09");
+    ["an MQTT failure on a lock with no P2P endpoint", DeviceType.LOCK_85L0, false, "mqtt"],
+    ["a P2P failure on a Smart Lock C220", DeviceType.LOCK_8506, true, "p2p"],
+  ] as const)("rejects as it is on %s, without trying the other transport", async (_name, deviceType, hasP2p, wire) => {
+    const { internals } = facade(deviceType);
+    const failure = new Error("no ff09 0x2c reply");
+    const mqtt = vi.spyOn(internals.mqtt, "exchangeFf09");
+    const p2p = vi.spyOn(internals.p2p, "exchangeFf09");
+    const [used, other] = wire === "mqtt" ? [mqtt, p2p] : [p2p, mqtt];
+    used.mockRejectedValue(failure);
 
     await expect(internals.ff09SettingsReaderFor(SN, ctx(hasP2p))!.exchange!(0x2c, 6012, [])).rejects.toBe(failure);
-    expect(overP2p).not.toHaveBeenCalled();
+    expect(other).not.toHaveBeenCalled();
   });
 
   it("names a covering station's serial, and none for a device that is its own station", async () => {

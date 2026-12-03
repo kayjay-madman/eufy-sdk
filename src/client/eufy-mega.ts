@@ -15,12 +15,7 @@
  */
 import { EventEmitter } from "node:events";
 import { MegaHttpClient, LoginStatus, SessionExpiredError, type LoginResult } from "../transport/http/mega-client.js";
-import {
-  DeviceTopicsDeniedError,
-  SecureMqtt,
-  isNotAuthorized,
-  type SecureMqttCredentials,
-} from "../transport/mqtt/secure-mqtt.js";
+import { SecureMqtt, isNotAuthorized, type SecureMqttCredentials } from "../transport/mqtt/secure-mqtt.js";
 import { mqttAppName, mqttScopeFor, type MqttScope } from "../transport/mqtt/topics.js";
 import { buildAppShapedClientId, mqttUuidFrom } from "../transport/mqtt/app-client-id.js";
 import { parseStateInfoSignal } from "../transport/mqtt/availability.js";
@@ -1591,12 +1586,9 @@ export class EufyMega extends EventEmitter {
    * `CommandContext.adminUserId`'s own doc: "present on lock-family devices, absent elsewhere").
    *
    * It earns its own boundary because `GET_SETTINGS` is a request/reply query that neither
-   * `CommandSink` (write-only) nor `MediaProvider.p2pQuery` (P2P-only, no decrypt) fits. `exchange` goes
-   * over secure MQTT, the wire the vendor app sends these commands on, including to a lock with a P2P
-   * endpoint; where the security cluster denies every topic of the device, as it does a Smart Lock C220's,
-   * it goes over the device's own P2P session, which the C220 answers. Named for the frame family rather
-   * than the capability, so this facade stays capability-neutral like the layers below it — see
-   * `CapabilityModule.actions`'s doc before adding another.
+   * `CommandSink` (write-only) nor `MediaProvider.p2pQuery` (P2P-only, no decrypt) fits. `exchange` takes the
+   * same transport ({@link ff09OverP2p}). Named for the frame family rather than the capability, so this facade
+   * stays capability-neutral like the layers below it — see `CapabilityModule.actions`'s doc before adding another.
    */
   private ff09SettingsReaderFor(sn: string, ctx: CommandContext): Ff09SettingsReader | undefined {
     if (!ctx.adminUserId) return undefined;
@@ -1604,7 +1596,7 @@ export class EufyMega extends EventEmitter {
     const deviceSn = ctx.serial ?? "";
     return {
       getAutoLockState: () =>
-        ctx.hasP2p && !this.ff09OverMqtt(this.registry.require(sn))
+        this.ff09OverP2p(sn, ctx)
           ? this.p2p.getAutoLockState(sn, { adminUserId, deviceSn })
           : this.mqtt.getAutoLockState(sn, { adminUserId, deviceSn }),
       exchange: (commandCode, apiCommand, fields) =>
@@ -1613,16 +1605,17 @@ export class EufyMega extends EventEmitter {
   }
 
   /**
-   * One `ff09` command and its reply: over secure MQTT, and over the device's own P2P session when the
-   * security cluster denies every topic of a device that has one. Any other failure rejects as it is.
+   * Whether the device's `ff09` request/reply frames ride its own P2P session: it has one and is not a standalone
+   * video lock ({@link ff09OverMqtt}). A Smart Lock C220 answers them there, and never on the security cluster,
+   * which takes its topic.
    */
-  private async exchangeFf09(sn: string, ctx: CommandContext, req: Ff09CommandFrameInput): Promise<Ff09Reply> {
-    try {
-      return await this.mqtt.exchangeFf09(sn, req);
-    } catch (e) {
-      if (ctx.hasP2p && e instanceof DeviceTopicsDeniedError) return this.p2p.exchangeFf09(sn, req);
-      throw e;
-    }
+  private ff09OverP2p(sn: string, ctx: CommandContext): boolean {
+    return !!ctx.hasP2p && !this.ff09OverMqtt(this.registry.require(sn));
+  }
+
+  /** One `ff09` command and its reply, over the device's own P2P session where {@link ff09OverP2p}, else secure MQTT. */
+  private exchangeFf09(sn: string, ctx: CommandContext, req: Ff09CommandFrameInput): Promise<Ff09Reply> {
+    return this.ff09OverP2p(sn, ctx) ? this.p2p.exchangeFf09(sn, req) : this.mqtt.exchangeFf09(sn, req);
   }
 
   /**
