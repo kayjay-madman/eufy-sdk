@@ -59,6 +59,7 @@ await dev.lock?.()?.lock?.();
 await dev.lock?.()?.setAutoLock?.(true, 60); // enable, 60s delay
 await eufy.setProperty(sn, "smart_lock_rain_mode_switch", true); // a described lock setting
 await dev.lock?.()?.addPasscode?.("Guest", "13572468"); // Smart Lock C33 or C30 — a permanent keypad code
+await dev.lock?.()?.addPasscode?.("Guest", "24681357", { starts: "2026-12-01T15:00", ends: "2026-12-04T11:00" });
 const [listed] = await eufy.getDevices();
 await eufy.setHouseMode(listed!.houseId!, ArmingMode.home); // arm the stations of a house
 ```
@@ -73,8 +74,9 @@ permanent-outdoor-light line: on/off/brightness/custom colour/effect — see the
 `ptz` (rotate + left/right/up/down, zoom, and a `preset()` sub-API — see the [PTZ guide](/ptz)), plus
 `arming`, `lock` (lock/unlock/setAutoLock on both the P2P video lock and the MQTT garage door; lock/unlock
 also on the classic Wi-Fi lock over its own keyed envelope, both directions hardware-confirmed, where
-`setAutoLock` is absent — optional accessor, `?.()`; addPasscode on the Smart Lock C33 and C30; `unlock()` alone
-opens a standalone SmartDrop lid), and `siren` (volume, alarm duration, and test/stop triggers — see below).
+`setAutoLock` is absent — optional accessor, `?.()`; addPasscode on the Smart Lock C33 and C30, permanent or
+within a time span on its own clock; `unlock()` alone opens a standalone SmartDrop lid), and `siren` (volume,
+alarm duration, and test/stop triggers — see below).
 
 > **Unverified writes are absent, they don't guess.** A write method present on a `dev.<cap>()` object
 > means its wire is verified — so you know at compile time what's settable. Where a write isn't yet
