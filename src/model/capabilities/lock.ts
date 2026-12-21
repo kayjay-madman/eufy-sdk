@@ -219,9 +219,10 @@ function nativeReport(signal: InboundSignal): Record<string, unknown> | undefine
 
 /**
  * The keypad's `ff09` opcodes and the envelope `apiCommand` the app sends them under on a C33, C30 and S3: add a code,
- * read one back by its password id (QUERY_PW, the code in `a1`), and delete a user with every code stored under it.
+ * change a user's code, read one back by its password id (QUERY_PW, the code in `a1`), and delete a user with every
+ * code stored under it.
  */
-const KEYPAD = { add: 0x24, readBack: 0x27, delete: 0x2d, apiCommand: 6012 } as const;
+const KEYPAD = { add: 0x24, change: 0x26, readBack: 0x27, delete: 0x2d, apiCommand: 6012 } as const;
 
 /**
  * The locks that take keypad codes over `ff09`: the Smart Lock C33, C30 and C220 and the FamiLock S3. The C220 takes
@@ -477,6 +478,31 @@ async function addPasscode(
 }
 
 /**
+ * Change the code of the keypad user `shortUserId` as the app does: one frame carrying the short id and the new code
+ * in ASCII, which the lock answers with status `0`. The code keeps its password id and schedule, and the cloud, which
+ * never holds the code, is left as it is. A short id that is not 4 hex digits, the acting account's own
+ * `ownShortUserId`, and a passcode that is not digits reject before anything is sent; a lock refusal rejects with its
+ * status.
+ */
+async function changePasscode(
+  exchange: NonNullable<Ff09SettingsReader["exchange"]>,
+  ownShortUserId: string,
+  shortUserId: string,
+  passcode: string,
+): Promise<void> {
+  if (!/^[0-9a-fA-F]{4}$/.test(shortUserId)) throw new Error("lock.changePasscode: a short id is 4 hex digits");
+  if (shortUserId.toLowerCase() === ownShortUserId.toLowerCase()) {
+    throw new Error("lock.changePasscode: refusing to change the account's own user");
+  }
+  if (!/^\d+$/.test(passcode)) throw new Error("lock.changePasscode: a passcode is digits only");
+  const reply = await exchange(KEYPAD.change, KEYPAD.apiCommand, [
+    Buffer.from(shortUserId, "hex"),
+    Buffer.from(passcode, "ascii"),
+  ]);
+  if (reply.status !== 0) throw new Error(`lock.changePasscode: device result ${reply.status}`);
+}
+
+/**
  * Delete a keypad user as the app does: the lock drops the user `shortUserId` and every code stored under it,
  * answering status `0`, then the cloud drops the user's record and the passwords recorded under it. A lock refusal
  * rejects with its status before the cloud is touched. A short id that is not 4 hex digits, and the acting account's
@@ -647,6 +673,22 @@ export const LOCK_MEMBERS = {
         : undefined;
     },
     "Add a keypad passcode for a new user: permanent, within a time span, on repeated weekdays, or once.",
+  ),
+
+  /**
+   * Change a keypad user's code on a Smart Lock C33, C30 or C220 or a FamiLock S3, keeping its schedule; refuses the
+   * account's own.
+   */
+  changePasscode: provided(
+    "deviceUsers",
+    (_users, { ctx, ff09Settings }) => {
+      const exchange = ff09Settings?.exchange?.bind(ff09Settings);
+      const own = ctx.shortUserId;
+      return KEYPAD_LOCKS.includes(ctx.deviceType) && exchange && own
+        ? (shortUserId: string, passcode: string) => changePasscode(exchange, own, shortUserId, passcode)
+        : undefined;
+    },
+    "Change a keypad user's passcode, keeping its schedule.",
   ),
 
   /**

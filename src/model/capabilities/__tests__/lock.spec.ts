@@ -596,6 +596,25 @@ describe("lock capability — keypad passcodes", () => {
     expect(has(c33Ctx, { ff09Settings: readOnly, deviceUsers })).toBe(false);
   });
 
+  it("changes a user's code with one frame, leaving the cloud as it is, and sends nothing it cannot send", async () => {
+    const { acts, deviceUsers, ff09Settings, order } = keypad(answer(0));
+
+    await acts.changePasscode!("000a", "24681357");
+    expect(ff09Settings.exchange).toHaveBeenCalledWith(0x26, 6012, [
+      Buffer.from([0x00, 0x0a]),
+      Buffer.from("24681357", "ascii"),
+    ]);
+    expect(order).toEqual(["exchange"]);
+    expect(deviceUsers.savePassword).not.toHaveBeenCalled();
+
+    await expect(keypad(answer(5)).acts.changePasscode!("000a", "2468")).rejects.toThrow("device result 5");
+    const unsent = keypad(answer(0));
+    await expect(unsent.acts.changePasscode!("0a", "2468")).rejects.toThrow(/4 hex digits/);
+    await expect(unsent.acts.changePasscode!(c33Ctx.shortUserId!, "2468")).rejects.toThrow(/account's own user/);
+    await expect(unsent.acts.changePasscode!("000a", "24a8")).rejects.toThrow(/digits only/);
+    expect(unsent.order).toEqual([]);
+  });
+
   it("deletes a user on the lock, then its cloud record", async () => {
     const { acts, deviceUsers, ff09Settings, order } = keypad(answer(0));
 
