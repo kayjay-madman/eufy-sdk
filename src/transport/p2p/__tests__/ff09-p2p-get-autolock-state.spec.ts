@@ -44,22 +44,18 @@ interface FakeSession extends FakeP2PSession {
 
 function makeRouter(plain: Buffer, opts: { noReply?: boolean; replyTo?: number } = {}) {
   const session = connectedSession() as FakeSession;
-  let getCount = 0;
   session.sendSetPayload = vi.fn((_cmd, payload) => {
     const p = payload as { apiCommand: number; time: number };
     if (!opts.noReply && p.apiCommand === (opts.replyTo ?? LOCK_API_COMMAND.GET_SETTINGS)) {
-      getCount++;
-      if (getCount === 1) {
-        const lockPayload = buildResponseFrame(plain, p.time);
-        queueMicrotask(() => {
-          session.emit("data", {
-            json: {
-              cmd: CMD_TRANSFER_PAYLOAD,
-              payload: { dev_sn: SN, lock_payload: lockPayload, time: p.time.toString(16) },
-            },
-          });
+      const lockPayload = buildResponseFrame(plain, p.time);
+      queueMicrotask(() => {
+        session.emit("data", {
+          json: {
+            cmd: CMD_TRANSFER_PAYLOAD,
+            payload: { dev_sn: SN, lock_payload: lockPayload, time: p.time.toString(16) },
+          },
         });
-      }
+      });
     }
     return true;
   });
@@ -164,5 +160,21 @@ describe("P2PCommandRouter.exchangeFf09", () => {
     const tlv = walkFf09Tlv(plain, 0, plain.length);
     expect(tlv.get(0xa2)?.toString("ascii")).toBe(ADMIN);
     expect(tlv.get(0xa3)?.toString("ascii")).toBe("1357");
+  });
+
+  it("sends each frame to the lock under its next seq_num, counting on from the last one sent", async () => {
+    const { router, session } = makeRouter(Buffer.from("00a1020007", "hex"), { replyTo: 6012 });
+    const req = { adminUserId: ADMIN, deviceSn: SN, commandCode: 0x27, apiCommand: 6012, fields: [] };
+
+    for (let i = 0; i < 2; i++) {
+      const sent = router.exchangeFf09(SN, req);
+      await vi.advanceTimersByTimeAsync(30_000);
+      await sent;
+    }
+
+    const [first, second] = vi
+      .mocked(session.sendSetPayload)
+      .mock.calls.map((c) => (c[1] as { seq_num: number }).seq_num);
+    expect(second).toBe(first! + 1);
   });
 });

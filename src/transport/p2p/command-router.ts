@@ -2252,8 +2252,18 @@ export class P2PCommandRouter {
     return Object.fromEntries(Object.entries(base.fields).map(([k, d]) => [k, payload[k] ?? answer[k] ?? d]));
   }
 
-  /** Per lock, the last `seq_num` a v2 lock setting carried (`SecuritySeqNumManager`); unseen, the clock in seconds. */
+  /**
+   * Per lock, the last `seq_num` a v2 lock setting or an awaited `ff09` frame carried (`SecuritySeqNumManager`);
+   * unseen, the clock in seconds.
+   */
   private readonly lockSeq = new Map<string, number>();
+
+  /** The lock `sn`'s next `seq_num` ({@link lockSeq}). */
+  private nextLockSeq(sn: string): number {
+    const seqNum = (this.lockSeq.get(sn) ?? Math.trunc(Date.now() / 1000)) + 1;
+    this.lockSeq.set(sn, seqNum);
+    return seqNum;
+  }
 
   /**
    * The params a v2 lock setting over its station replaces the descriptor's with (`handleV2Payload`): the `ff09`
@@ -2289,9 +2299,12 @@ export class P2PCommandRouter {
       subVersion: lock.subVersion,
       functionType: lock.functionType,
     });
-    const seqNum = (this.lockSeq.get(sn) ?? Math.trunc(Date.now() / 1000)) + 1;
-    this.lockSeq.set(sn, seqNum);
-    return { lock_payload: frame.lockPayload, seq_num: seqNum, apiCommand: lock.apiCommand, time: frame.time };
+    return {
+      lock_payload: frame.lockPayload,
+      seq_num: this.nextLockSeq(sn),
+      apiCommand: lock.apiCommand,
+      time: frame.time,
+    };
   }
 
   /** Per station, the last pass-through `seq_num` (`ESLSeqNumManager`); unseen, the clock in seconds. */
@@ -2426,7 +2439,8 @@ export class P2PCommandRouter {
    * Shared send-and-wait step behind {@link sendFf09Autolock} (which reads to preserve A7/A8 across
    * a write), {@link getAutoLockState} (which reads for its own sake) and {@link exchangeFf09} — extracted so
    * they don't drift on the arm-before-send / listener-leak / keyTime-matching machinery. Sends `query`, the
-   * settings GET unless given another frame, named `what` in the timeout error. Arms a
+   * settings GET unless given another frame, under the lock's next `seq_num` ({@link nextLockSeq}), named `what` in
+   * the timeout error. Arms a
    * `session.on("data", …)` listener BEFORE sending (same ordering as {@link p2pQuery}); the
    * `cleanup`/`onData`/`timer` are hoisted out of the Promise executor so the try/catch can tear the
    * listener down if the send itself throws (without it a send failure would leak `onData` on the
@@ -2470,7 +2484,7 @@ export class P2PCommandRouter {
       await this.sendSetPayloadEnvelope(
         sn,
         CMD_TRANSFER_PAYLOAD,
-        ff09TransferPayload(query),
+        { ...ff09TransferPayload(query), seq_num: this.nextLockSeq(sn) },
         resolved.channel,
         0,
         resolved,
